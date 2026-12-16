@@ -10,7 +10,7 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 
 /**
- * Tests for TimeMath per spec section 9.
+ * Tests for TimeMath.
  *
  * Covers: exact boundary, normal day, midnight, DST gap, DST overlap,
  * cross-midnight window.

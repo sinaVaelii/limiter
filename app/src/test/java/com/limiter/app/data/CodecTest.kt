@@ -8,7 +8,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Codec round-trip tests per spec section 19.
+ * Codec round-trip tests.
  */
 class CodecTest {
 

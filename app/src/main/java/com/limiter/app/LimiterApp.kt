@@ -8,7 +8,10 @@ import com.limiter.app.data.CriticalPackageResolver
 import com.limiter.app.data.DataStoreLockStateStore
 import com.limiter.app.data.DeviceCriticalPackageResolver
 import com.limiter.app.data.LockStateStore
+import com.limiter.app.data.MonkModeRepository
+import com.limiter.app.data.PunishmentRepository
 import com.limiter.app.data.SettingsRepository
+import com.limiter.app.data.UsageLimitRepository
 import com.limiter.app.data.UsageSnapshotStore
 import com.limiter.app.data.UsageStatsReader
 import com.limiter.app.data.lockStateDataStore
@@ -48,6 +51,18 @@ class LimiterApp : Application() {
         SettingsRepository(settingsDataStore)
     }
 
+    val monkModeRepository: MonkModeRepository by lazy {
+        MonkModeRepository(settingsDataStore)
+    }
+
+    val punishmentRepository: PunishmentRepository by lazy {
+        PunishmentRepository(settingsDataStore)
+    }
+
+    val usageLimitRepository: UsageLimitRepository by lazy {
+        UsageLimitRepository(settingsDataStore)
+    }
+
     val usageSnapshotStore: UsageSnapshotStore by lazy {
         UsageSnapshotStore(usageSnapshotDataStore)
     }
@@ -68,7 +83,7 @@ class LimiterApp : Application() {
         com.limiter.app.data.DeviceSystemStatusChecker(this, dpmGateway, usageStatsReader)
     }
 
-    // ---- Stage 3 additions ----
+    // Core infrastructure and DPM bindings
 
     val dpmGateway: DpmGateway by lazy {
         DeviceDpmGateway(this)
@@ -84,32 +99,36 @@ class LimiterApp : Application() {
 
     /**
      * LockCoordinator — the authoritative lock transition boundary.
-     * Only available when Stage 3 components are wired.
      */
-    val lockCoordinator: LockCoordinator? by lazy {
+    val lockCoordinator: LockCoordinator by lazy {
         LockCoordinator(
             gateway = dpmGateway,
             freezer = appFreezer,
             lockStateStore = lockStateStore,
             settingsRepository = settingsRepository,
             criticalPackageResolver = criticalPackageResolver,
-            timeSource = timeSource
+            timeSource = timeSource,
+            monkModeRepository = monkModeRepository,
+            punishmentRepository = punishmentRepository,
+            usageLimitRepository = usageLimitRepository
         )
     }
 
     /**
      * Limit-reached callback for the monitor service.
-     * Stage 3: wired to LockCoordinator.
      */
     var limitReachedCallback: UsageMonitorService.LimitReachedCallback? = null
         get() = lockCoordinator
 
-    val timeWindowScheduler: TimeWindowScheduler? by lazy {
+    val timeWindowScheduler: TimeWindowScheduler by lazy {
         TimeWindowScheduler(
             context = this,
             settingsRepository = settingsRepository,
             lockStateStore = lockStateStore,
-            timeSource = timeSource
+            timeSource = timeSource,
+            monkModeRepository = monkModeRepository,
+            punishmentRepository = punishmentRepository,
+            usageLimitRepository = usageLimitRepository
         )
     }
 
@@ -130,9 +149,19 @@ class LimiterApp : Application() {
         // No blocking or heavy initialization on main thread.
         applicationScope.launch(kotlinx.coroutines.Dispatchers.Default) {
             if (isDeviceOwner()) {
-                lockCoordinator?.reconcile()
-                timeWindowScheduler?.reschedule()
-                com.limiter.app.service.UsageMonitorService.start(this@LimiterApp)
+                try {
+                    lockCoordinator.reconcile()
+                } catch (e: Exception) {
+                    android.util.Log.e("Limiter", "Failed during startup reconcile", e)
+                }
+                timeWindowScheduler.reschedule()
+                try {
+                    com.limiter.app.service.UsageMonitorService.start(this@LimiterApp)
+                } catch (e: android.app.ForegroundServiceStartNotAllowedException) {
+                    android.util.Log.e("Limiter", "Foreground service start not allowed in LimiterApp.onCreate", e)
+                } catch (e: Exception) {
+                    android.util.Log.e("Limiter", "Failed to start UsageMonitorService in LimiterApp.onCreate", e)
+                }
             }
         }
     }

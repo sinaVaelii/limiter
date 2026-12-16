@@ -36,7 +36,7 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class MainViewModelR4Test {
+class MainViewModelTest {
 
     @get:Rule
     val tempFolder = TemporaryFolder()
@@ -52,6 +52,9 @@ class MainViewModelR4Test {
     private lateinit var usageSnapshotStore: UsageSnapshotStore
     private lateinit var timeSource: FakeTimeSource
     private lateinit var resolver: FakeCriticalPackageResolver
+    private lateinit var monkModeRepository: com.limiter.app.data.MonkModeRepository
+    private lateinit var punishmentRepository: com.limiter.app.data.PunishmentRepository
+    private lateinit var usageLimitRepository: com.limiter.app.data.UsageLimitRepository
     private lateinit var discoveryRepo: FakeAppDiscoveryRepository
     private lateinit var coordinator: LockCoordinator
     private lateinit var statusChecker: FakeSystemStatusChecker
@@ -136,13 +139,37 @@ class MainViewModelR4Test {
             resolver = resolver
         )
 
+        val monkFile = tempFolder.newFile("test_monk.preferences_pb")
+        val monkDataStore = PreferenceDataStoreFactory.create(
+            scope = testScope,
+            produceFile = { monkFile }
+        )
+        monkModeRepository = com.limiter.app.data.MonkModeRepository(monkDataStore)
+
+        val punishmentFile = tempFolder.newFile("test_punishment.preferences_pb")
+        val punishmentDataStore = PreferenceDataStoreFactory.create(
+            scope = testScope,
+            produceFile = { punishmentFile }
+        )
+        punishmentRepository = com.limiter.app.data.PunishmentRepository(punishmentDataStore)
+
+        val usageLimitFile = tempFolder.newFile("test_usage_limit.preferences_pb")
+        val usageLimitDataStore = PreferenceDataStoreFactory.create(
+            scope = testScope,
+            produceFile = { usageLimitFile }
+        )
+        usageLimitRepository = com.limiter.app.data.UsageLimitRepository(usageLimitDataStore)
+
         coordinator = LockCoordinator(
             gateway = gateway,
             freezer = freezer,
             lockStateStore = lockStateStore,
             settingsRepository = settingsRepository,
             criticalPackageResolver = resolver,
-            timeSource = timeSource
+            timeSource = timeSource,
+            monkModeRepository = monkModeRepository,
+            punishmentRepository = punishmentRepository,
+            usageLimitRepository = usageLimitRepository
         )
 
         statusChecker = FakeSystemStatusChecker()
@@ -158,7 +185,12 @@ class MainViewModelR4Test {
             lockCoordinator = coordinator,
             appDiscoveryRepository = discoveryRepo,
             criticalPackageResolver = resolver,
-            systemStatusChecker = statusChecker
+            systemStatusChecker = statusChecker,
+            ioDispatcher = testDispatcher,
+            defaultDispatcher = testDispatcher,
+            monkModeRepository = monkModeRepository,
+            punishmentRepository = punishmentRepository,
+            usageLimitRepository = usageLimitRepository
         )
     }
 
@@ -251,10 +283,182 @@ class MainViewModelR4Test {
             isUserControlDisabled = true
         )
         viewModel.refreshSystemStatus()
+        testScheduler.advanceUntilIdle()
 
         val state = viewModel.uiState.first()
         assertTrue(state.isDeviceOwner)
         assertFalse(state.hasUsageAccess)
         assertFalse(state.hasExactAlarmPermission)
+    }
+
+    @Test
+    fun monkMode_addAndDeferredRemovalAndCancel_updatesState() = runTest(testDispatcher) {
+        val pkg = "com.monk.test"
+        viewModel.addMonkPackage(pkg)
+        testScheduler.advanceUntilIdle()
+
+        var state = viewModel.uiState.first()
+        assertTrue(state.monkModeConfig.selectedPackages.contains(pkg))
+        assertTrue(state.monkModeConfig.pendingRemovals.isEmpty())
+
+        // Request 32h deferred removal (does NOT remove immediately)
+        viewModel.requestMonkPackageRemoval(pkg)
+        testScheduler.advanceUntilIdle()
+        state = viewModel.uiState.first()
+        assertTrue(state.monkModeConfig.selectedPackages.contains(pkg))
+        assertTrue(state.monkModeConfig.pendingRemovals.containsKey(pkg))
+
+        // Cancel pending removal
+        viewModel.cancelMonkPackageRemoval(pkg)
+        testScheduler.advanceUntilIdle()
+        state = viewModel.uiState.first()
+        assertTrue(state.monkModeConfig.selectedPackages.contains(pkg))
+        assertFalse(state.monkModeConfig.pendingRemovals.containsKey(pkg))
+    }
+
+    @Test
+    fun punishmentMode_validatesRange_defersDisable32h_andDefersLoosening4h() = runTest(testDispatcher) {
+        // Invalid duration < 10
+        viewModel.setPunishmentConfig(9, 30)
+        testScheduler.advanceUntilIdle()
+        var state = viewModel.uiState.first()
+        assertFalse(state.punishmentConfig.isConfigured)
+
+        // Invalid duration > 20
+        viewModel.setPunishmentConfig(25, 30)
+        testScheduler.advanceUntilIdle()
+        state = viewModel.uiState.first()
+        assertFalse(state.punishmentConfig.isConfigured)
+
+        // Invalid negative gap tolerance
+        viewModel.setPunishmentConfig(15, -5)
+        testScheduler.advanceUntilIdle()
+        state = viewModel.uiState.first()
+        assertFalse(state.punishmentConfig.isConfigured)
+
+        // Initial valid configuration is immediate
+        viewModel.setPunishmentConfig(15, 30)
+        testScheduler.advanceUntilIdle()
+        state = viewModel.uiState.first()
+        assertTrue(state.punishmentConfig.isConfigured)
+        assertEquals(15, state.punishmentConfig.durationMinutes)
+        assertEquals(30, state.punishmentConfig.gapToleranceSeconds)
+
+        // Loosening defers for 4h
+        viewModel.setPunishmentConfig(12, 45)
+        testScheduler.advanceUntilIdle()
+        state = viewModel.uiState.first()
+        assertEquals(15, state.punishmentConfig.durationMinutes)
+        assertEquals(30, state.punishmentConfig.gapToleranceSeconds)
+        assertEquals(12, state.punishmentConfig.pendingEdit?.durationMinutes)
+
+        // Cancel pending edit
+        viewModel.cancelPendingPunishmentEdit()
+        testScheduler.advanceUntilIdle()
+        state = viewModel.uiState.first()
+        assertEquals(null, state.punishmentConfig.pendingEdit)
+
+        // Request Disable defers 32h (stays active meanwhile)
+        viewModel.requestPunishmentDisable()
+        testScheduler.advanceUntilIdle()
+        state = viewModel.uiState.first()
+        assertTrue(state.punishmentConfig.isConfigured)
+        assertTrue(state.punishmentConfig.pendingDisableEffectiveAtMillis != null)
+
+        // Cancel Disable
+        viewModel.cancelPunishmentDisable()
+        testScheduler.advanceUntilIdle()
+        state = viewModel.uiState.first()
+        assertEquals(null, state.punishmentConfig.pendingDisableEffectiveAtMillis)
+    }
+
+    @Test
+    fun evaluatePrecedence_monkAndPunishment_resolvesWinner() = runTest(testDispatcher) {
+        val pkg = "org.telegram.messenger"
+        viewModel.addMonkPackage(pkg)
+        viewModel.setPunishmentConfig(15, 30)
+        testScheduler.advanceUntilIdle()
+
+        // 12:00 UTC is inside monk window (00:00–20:00)
+        val eval = viewModel.evaluatePrecedence(pkg)
+        assertTrue(eval.isRestricted)
+        assertEquals(com.limiter.app.policy.RestrictionPrecedencePolicy.ActiveRestriction.RuleType.MONK_MODE, eval.winningRestriction?.ruleType)
+    }
+
+    @Test
+    fun appTheme_updatesAndPersists() = runTest(testDispatcher) {
+        assertEquals(com.limiter.app.ui.theme.AppTheme.DARK, viewModel.appTheme.value)
+
+        viewModel.setAppTheme(com.limiter.app.ui.theme.AppTheme.MATRIX)
+        testScheduler.advanceUntilIdle()
+        assertEquals(com.limiter.app.ui.theme.AppTheme.MATRIX, viewModel.appTheme.value)
+
+        viewModel.setAppTheme(com.limiter.app.ui.theme.AppTheme.CYBERPUNK)
+        testScheduler.advanceUntilIdle()
+        assertEquals(com.limiter.app.ui.theme.AppTheme.CYBERPUNK, viewModel.appTheme.value)
+    }
+
+    @Test
+    fun punishmentPackages_addAndDeferredRemoval() = runTest(testDispatcher) {
+        viewModel.addPunishmentPackage("com.instagram.android")
+        testScheduler.advanceUntilIdle()
+        var state = viewModel.uiState.first()
+        assertTrue(state.punishmentConfig.selectedPackages.contains("com.instagram.android"))
+
+        viewModel.requestPunishmentPackageRemoval("com.instagram.android")
+        testScheduler.advanceUntilIdle()
+        state = viewModel.uiState.first()
+        assertTrue(state.punishmentConfig.selectedPackages.contains("com.instagram.android"))
+        assertTrue(state.punishmentConfig.pendingPackageRemovals.containsKey("com.instagram.android"))
+
+        viewModel.cancelPunishmentPackageRemoval("com.instagram.android")
+        testScheduler.advanceUntilIdle()
+        state = viewModel.uiState.first()
+        assertFalse(state.punishmentConfig.pendingPackageRemovals.containsKey("com.instagram.android"))
+    }
+
+    @Test
+    fun usageLimit_addDecreaseOnly_andDeferredRemoval() = runTest(testDispatcher) {
+        // Below 30m rejected
+        viewModel.addOrTightenUsageLimit("com.reddit.frontpage", 20)
+        testScheduler.advanceUntilIdle()
+        assertFalse("com.reddit.frontpage" in viewModel.uiState.first().usageLimitConfig.limits)
+
+        // Above 360m rejected
+        viewModel.addOrTightenUsageLimit("com.reddit.frontpage", 400)
+        testScheduler.advanceUntilIdle()
+        assertFalse("com.reddit.frontpage" in viewModel.uiState.first().usageLimitConfig.limits)
+
+        // Valid limit accepted
+        viewModel.addOrTightenUsageLimit("com.reddit.frontpage", 90)
+        testScheduler.advanceUntilIdle()
+        assertEquals(90, viewModel.uiState.first().usageLimitConfig.limits["com.reddit.frontpage"]?.limitMinutes)
+
+        // Increase rejected
+        viewModel.addOrTightenUsageLimit("com.reddit.frontpage", 120)
+        testScheduler.advanceUntilIdle()
+        assertEquals(90, viewModel.uiState.first().usageLimitConfig.limits["com.reddit.frontpage"]?.limitMinutes)
+
+        // Decrease allowed
+        viewModel.addOrTightenUsageLimit("com.reddit.frontpage", 45)
+        testScheduler.advanceUntilIdle()
+        assertEquals(45, viewModel.uiState.first().usageLimitConfig.limits["com.reddit.frontpage"]?.limitMinutes)
+
+        // 32h deferred removal & cancel
+        viewModel.requestUsageLimitRemoval("com.reddit.frontpage")
+        testScheduler.advanceUntilIdle()
+        assertTrue(viewModel.uiState.first().usageLimitConfig.pendingRemovals.containsKey("com.reddit.frontpage"))
+
+        viewModel.cancelUsageLimitRemoval("com.reddit.frontpage")
+        testScheduler.advanceUntilIdle()
+        assertFalse(viewModel.uiState.first().usageLimitConfig.pendingRemovals.containsKey("com.reddit.frontpage"))
+    }
+
+    @Test
+    fun dailyGoals_updatesInState() = runTest(testDispatcher) {
+        viewModel.setDailyGoals("Ship feature and finish chapter 3")
+        testScheduler.advanceUntilIdle()
+        val state = viewModel.uiState.first()
+        assertEquals("Ship feature and finish chapter 3", state.monkModeConfig.dailyGoals)
     }
 }

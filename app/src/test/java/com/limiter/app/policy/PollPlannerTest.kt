@@ -4,7 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 /**
- * Tests for PollPlanner per spec section 16.
+ * Tests for PollPlanner.
  *
  * Rules:
  *   remaining > 30 min → 5 min

@@ -7,7 +7,7 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 
 /**
- * Unit tests for SelfLockPolicy per R4 specification.
+ * Unit tests for SelfLockPolicy.
  */
 class SelfLockPolicyTest {
 

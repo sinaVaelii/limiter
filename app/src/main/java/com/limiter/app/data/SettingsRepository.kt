@@ -30,6 +30,23 @@ class SettingsRepository(
         Codec.decodePending(raw)
     }
 
+    /** Flow of selected UI theme. */
+    val appTheme: Flow<com.limiter.app.ui.theme.AppTheme> = dataStore.data.map { prefs ->
+        val raw = prefs[SettingsKeys.APP_THEME] ?: ""
+        when (raw) {
+            "CYBERPUNK" -> com.limiter.app.ui.theme.AppTheme.CYBERPUNK
+            "MATRIX" -> com.limiter.app.ui.theme.AppTheme.MATRIX
+            else -> com.limiter.app.ui.theme.AppTheme.DARK
+        }
+    }
+
+    /** Update selected UI theme. */
+    suspend fun setAppTheme(theme: com.limiter.app.ui.theme.AppTheme) {
+        dataStore.edit { prefs ->
+            prefs[SettingsKeys.APP_THEME] = theme.name
+        }
+    }
+
     /** Snapshot of current targets. */
     suspend fun snapshotTargets(): Map<String, TargetAppConfig> {
         return targets.first()
@@ -68,6 +85,17 @@ class SettingsRepository(
     /** Replace all pending changes atomically. */
     suspend fun setPending(changes: List<PendingChange>) {
         dataStore.edit { prefs ->
+            prefs[SettingsKeys.PENDING_CHANGES] = Codec.encodePending(changes)
+        }
+    }
+
+    /** Replace both targets and pending changes atomically in a single DataStore transaction. */
+    suspend fun setTargetsAndPending(
+        targets: Map<String, TargetAppConfig>,
+        changes: List<PendingChange>
+    ) {
+        dataStore.edit { prefs ->
+            prefs[SettingsKeys.TARGETS] = Codec.encodeTargets(targets)
             prefs[SettingsKeys.PENDING_CHANGES] = Codec.encodePending(changes)
         }
     }

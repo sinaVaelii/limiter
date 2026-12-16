@@ -3,7 +3,7 @@ package com.limiter.app.policy
 /**
  * Determines the next poll delay for the usage monitor service.
  *
- * Rules (spec section 16):
+ * Rules:
  *   remaining > 30 minutes  → 5 minutes
  *   remaining <= 30 minutes → 2 minutes
  *   remaining <= 12 minutes → 30 seconds

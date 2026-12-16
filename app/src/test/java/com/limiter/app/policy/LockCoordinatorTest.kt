@@ -37,6 +37,9 @@ class LockCoordinatorTest {
     private lateinit var settingsRepository: SettingsRepository
     private lateinit var timeSource: FakeTimeSource
     private lateinit var resolver: FakeCriticalPackageResolver
+    private lateinit var monkModeRepository: com.limiter.app.data.MonkModeRepository
+    private lateinit var punishmentRepository: com.limiter.app.data.PunishmentRepository
+    private lateinit var usageLimitRepository: com.limiter.app.data.UsageLimitRepository
     private lateinit var coordinator: LockCoordinator
 
     private val utc = ZoneId.of("UTC")
@@ -73,14 +76,38 @@ class LockCoordinatorTest {
         timeSource.setZone(utc)
         
         resolver = FakeCriticalPackageResolver()
-        
+
+        val monkFile = tempFolder.newFile("test_monk.preferences_pb")
+        val monkDataStore = PreferenceDataStoreFactory.create(
+            scope = testScope,
+            produceFile = { monkFile }
+        )
+        monkModeRepository = com.limiter.app.data.MonkModeRepository(monkDataStore)
+
+        val punishmentFile = tempFolder.newFile("test_punishment.preferences_pb")
+        val punishmentDataStore = PreferenceDataStoreFactory.create(
+            scope = testScope,
+            produceFile = { punishmentFile }
+        )
+        punishmentRepository = com.limiter.app.data.PunishmentRepository(punishmentDataStore)
+
+        val usageLimitFile = tempFolder.newFile("test_usage_limit.preferences_pb")
+        val usageLimitDataStore = PreferenceDataStoreFactory.create(
+            scope = testScope,
+            produceFile = { usageLimitFile }
+        )
+        usageLimitRepository = com.limiter.app.data.UsageLimitRepository(usageLimitDataStore)
+
         coordinator = LockCoordinator(
             gateway = gateway,
             freezer = freezer,
             lockStateStore = lockStateStore,
             settingsRepository = settingsRepository,
             criticalPackageResolver = resolver,
-            timeSource = timeSource
+            timeSource = timeSource,
+            monkModeRepository = monkModeRepository,
+            punishmentRepository = punishmentRepository,
+            usageLimitRepository = usageLimitRepository
         )
     }
 
@@ -355,7 +382,7 @@ class LockCoordinatorTest {
     }
 
     @Test
-    fun `reconcile - local epoch-day rollover applies eligible pending changes in Phase E`() = runTest {
+    fun `reconcile - local epoch-day rollover applies eligible pending changes`() = runTest {
         val pkg = "com.example.app"
         gateway.installedPackages.add(pkg)
         val initialConfig = TargetAppConfig(pkg, 60, 1320, 420)
@@ -441,7 +468,7 @@ class LockCoordinatorTest {
     }
 
     // -----------------------------------------------------------------------
-    // Pre-R2 Critical Hotfix Regression Tests
+    // Critical Restoration & Unlock Regression Tests
     // -----------------------------------------------------------------------
 
     @Test
@@ -722,6 +749,236 @@ class LockCoordinatorTest {
         assertTrue("ir.divar should be Unlocked after expiry", recordAfter.state is LockState.Unlocked)
         assertFalse("ir.divar must be unhidden", gateway.hiddenPackages.contains(pkg))
         assertFalse("ir.divar must be unsuspended", gateway.suspendedPackages.contains(pkg))
+    }
+
+    @Test
+    fun `enforceSelfProtection invokes dpmGateway enforceTimeTamperProtection`() {
+        assertFalse(gateway.timeTamperProtectionEnforced)
+        val result = coordinator.enforceSelfProtection()
+        assertEquals(LockCoordinator.SelfProtectionResult.Applied, result)
+        assertTrue(gateway.timeTamperProtectionEnforced)
+    }
+
+    @Test
+    fun `stranded lock with untilEpochMillis 5 days in future is clamped and unlocked immediately when reconcile runs at now`() = runTest {
+        val pkg = "com.example.stranded"
+        gateway.installedPackages.add(pkg)
+        gateway.hiddenPackages.add(pkg)
+        gateway.suspendedPackages.add(pkg)
+
+        val now = zdtToMillis(12, 0)
+        timeSource.setNowMillis(now)
+
+        // Set lock deadline 5 days into future (clock tamper simulation)
+        val fiveDaysFuture = now + 5L * 24 * 60 * 60 * 1000
+        lockStateStore.ensureRecord(pkg)
+        lockStateStore.lockUntilAtLeast(pkg, fiveDaysFuture)
+
+        // Target config with no active window right now (hide at 23:00, reveal at 07:00, now is 12:00)
+        settingsRepository.putTarget(
+            TargetAppConfig(
+                packageName = pkg,
+                dailyLimitMinutes = 60,
+                hideAtMinuteOfDay = 23 * 60,
+                revealAtMinuteOfDay = 7 * 60
+            )
+        )
+
+        val result = coordinator.reconcile()
+        assertTrue(result is LockCoordinator.ReconcileResult.Ok)
+
+        // Record must be transitioned to Unlocked
+        val recordAfter = lockStateStore.snapshot()[pkg]!!
+        assertEquals(LockState.Unlocked, recordAfter.state)
+
+        // Package must be physically unhidden and unsuspended
+        assertFalse(gateway.hiddenPackages.contains(pkg))
+        assertFalse(gateway.suspendedPackages.contains(pkg))
+
+        // LockEvent.Unlocked must be emitted
+        val okResult = result as LockCoordinator.ReconcileResult.Ok
+        assertTrue(okResult.events.any { it is LockCoordinator.LockEvent.Unlocked && it.pkg == pkg })
+    }
+
+    @Test
+    fun `reconcile - Monk Mode inside 00_00 to 20_00 locks and freezes target`() = runTest {
+        val pkg = "com.distracting.monk"
+        gateway.installedPackages.add(pkg)
+        monkModeRepository.addPackage(pkg)
+
+        // Set time to 14:00 (inside 00:00–20:00 window)
+        val now = zdtToMillis(14, 0)
+        timeSource.setNowMillis(now)
+
+        val result = coordinator.reconcile()
+        assertTrue(result is LockCoordinator.ReconcileResult.Ok)
+
+        val record = lockStateStore.snapshot()[pkg]
+        assertNotNull(record)
+        assertTrue(record!!.state is LockState.LockedUntil)
+        val lockedUntil = (record.state as LockState.LockedUntil).untilEpochMillis
+        assertEquals(zdtToMillis(20, 0), lockedUntil)
+        assertTrue(gateway.hiddenPackages.contains(pkg))
+        assertTrue(gateway.suspendedPackages.contains(pkg))
+    }
+
+    @Test
+    fun `reconcile - Monk Mode outside window does not freeze target`() = runTest {
+        val pkg = "com.distracting.monk"
+        gateway.installedPackages.add(pkg)
+        monkModeRepository.addPackage(pkg)
+
+        // Set time to 21:00 (outside window)
+        val now = zdtToMillis(21, 0)
+        timeSource.setNowMillis(now)
+
+        val result = coordinator.reconcile()
+        assertTrue(result is LockCoordinator.ReconcileResult.Ok)
+
+        val record = lockStateStore.snapshot()[pkg]
+        assertNull(record)
+        assertFalse(gateway.hiddenPackages.contains(pkg))
+        assertFalse(gateway.suspendedPackages.contains(pkg))
+    }
+
+    @Test
+    fun `triggerPunishment - freezes package and sets cooldown deadline`() = runTest {
+        val pkg = "org.telegram.messenger"
+        gateway.installedPackages.add(pkg)
+        val now = zdtToMillis(15, 0)
+        timeSource.setNowMillis(now)
+
+        val durationMinutes = 15
+        val until = coordinator.triggerPunishment(pkg, durationMinutes)
+        assertEquals(now + 15 * 60_000L, until)
+
+        val record = lockStateStore.snapshot()[pkg]
+        assertNotNull(record)
+        assertTrue(record!!.state is LockState.LockedUntil)
+        assertEquals(until, (record.state as LockState.LockedUntil).untilEpochMillis)
+        assertTrue(gateway.hiddenPackages.contains(pkg))
+        assertTrue(gateway.suspendedPackages.contains(pkg))
+    }
+
+    @Test
+    fun `precedence - stricter restriction deadline wins when Monk Mode and Punishment overlap`() = runTest {
+        val pkg = "org.telegram.messenger"
+        gateway.installedPackages.add(pkg)
+        monkModeRepository.addPackage(pkg)
+
+        // At 19:50, Monk Mode deadline is 20:00 (10 mins away).
+        // Punishment triggers for 20 mins (until 20:10).
+        val now = zdtToMillis(19, 50)
+        timeSource.setNowMillis(now)
+
+        // Reconcile Monk Mode first -> locked until 20:00
+        coordinator.reconcile()
+        val monkDeadline = zdtToMillis(20, 0)
+        assertEquals(monkDeadline, (lockStateStore.snapshot()[pkg]?.state as? LockState.LockedUntil)?.untilEpochMillis)
+
+        // Now trigger punishment for 20 minutes -> extends to 20:10 (stricter wins)
+        val punishmentUntil = coordinator.triggerPunishment(pkg, 20)
+        assertEquals(now + 20 * 60_000L, punishmentUntil)
+        assertTrue(punishmentUntil > monkDeadline)
+
+        val effectiveDeadline = (lockStateStore.snapshot()[pkg]?.state as? LockState.LockedUntil)?.untilEpochMillis
+        assertEquals(punishmentUntil, effectiveDeadline)
+    }
+
+    @Test
+    fun `usageLimit - coexists with Monk Mode between 20_00 and 00_00 and preserves lock at midnight`() = runTest {
+        val pkg = "org.telegram.messenger"
+        gateway.installedPackages.add(pkg)
+        monkModeRepository.addPackage(pkg)
+        usageLimitRepository.addOrTightenLimit(pkg, 30)
+
+        // 19:00 -> locked by Monk Mode until 20:00
+        timeSource.setNowMillis(zdtToMillis(19, 0))
+        coordinator.reconcile()
+        assertEquals(zdtToMillis(20, 0), (lockStateStore.snapshot()[pkg]?.state as? LockState.LockedUntil)?.untilEpochMillis)
+        assertTrue(gateway.hiddenPackages.contains(pkg))
+
+        // 20:01 -> Monk Mode releases
+        timeSource.setNowMillis(zdtToMillis(20, 1))
+        coordinator.reconcile()
+        assertFalse(gateway.hiddenPackages.contains(pkg))
+        assertFalse(gateway.suspendedPackages.contains(pkg))
+
+        // 21:00 -> user hits 30m limit -> locks until 00:00 midnight
+        timeSource.setNowMillis(zdtToMillis(21, 0))
+        coordinator.onUsageLimitReached(pkg, 30 * 60_000L)
+        val midnight = ZonedDateTime.of(2024, 6, 16, 0, 0, 0, 0, utc).toInstant().toEpochMilli()
+        assertEquals(midnight, (lockStateStore.snapshot()[pkg]?.state as? LockState.LockedUntil)?.untilEpochMillis)
+        assertTrue(gateway.hiddenPackages.contains(pkg))
+        assertTrue(gateway.suspendedPackages.contains(pkg))
+
+        // 00:00 next day -> Monk Mode resumes until 20:00 seamlessly without unfreezing
+        timeSource.setNowMillis(midnight)
+        coordinator.reconcile()
+        val nextMonkReveal = ZonedDateTime.of(2024, 6, 16, 20, 0, 0, 0, utc).toInstant().toEpochMilli()
+        assertEquals(nextMonkReveal, (lockStateStore.snapshot()[pkg]?.state as? LockState.LockedUntil)?.untilEpochMillis)
+        assertTrue(gateway.hiddenPackages.contains(pkg))
+        assertTrue(gateway.suspendedPackages.contains(pkg))
+    }
+
+    @Test
+    fun `deferred 32h removal - keeps package locked until 32h elapse then unfreezes cleanly`() = runTest {
+        val pkg = "com.distracting.social"
+        gateway.installedPackages.add(pkg)
+        monkModeRepository.addPackage(pkg)
+
+        // Day 1 10:00 -> locked by Monk Mode until 20:00
+        val t0 = zdtToMillis(10, 0)
+        timeSource.setNowMillis(t0)
+        coordinator.reconcile()
+        assertTrue(gateway.hiddenPackages.contains(pkg))
+
+        // Schedule 32h removal at 10:00 (matures Day 2 18:00, during active Monk Mode window!)
+        monkModeRepository.scheduleRemoval(pkg, t0)
+
+        // At Day 2 17:59 (1 minute before 32h matures) -> STILL locked & frozen
+        timeSource.setNowMillis(t0 + DeferredActionPolicy.REMOVAL_DELAY_MILLIS - 60_000L)
+        coordinator.reconcile()
+        assertTrue(pkg in monkModeRepository.snapshot().selectedPackages)
+        assertTrue(gateway.hiddenPackages.contains(pkg))
+        assertTrue(gateway.suspendedPackages.contains(pkg))
+
+        // At Day 2 18:00 (exact 32h) -> removed from Monk Mode & physically unfrozen immediately
+        timeSource.setNowMillis(t0 + DeferredActionPolicy.REMOVAL_DELAY_MILLIS)
+        coordinator.reconcile()
+        assertFalse(pkg in monkModeRepository.snapshot().selectedPackages)
+        assertFalse(gateway.hiddenPackages.contains(pkg))
+        assertFalse(gateway.suspendedPackages.contains(pkg))
+        assertTrue(lockStateStore.snapshot()[pkg]?.state is LockState.Unlocked)
+    }
+
+    @Test
+    fun `deferred 32h removal - preserves lock if another active engine still restricts package`() = runTest {
+        val pkg = "com.multi.rule"
+        gateway.installedPackages.add(pkg)
+        monkModeRepository.addPackage(pkg)
+        usageLimitRepository.addOrTightenLimit(pkg, 30)
+
+        // Day 1 10:00 -> schedule 32h removal from Monk Mode (matures Day 2 18:00)
+        val t0 = zdtToMillis(10, 0)
+        timeSource.setNowMillis(t0)
+        coordinator.reconcile()
+        monkModeRepository.scheduleRemoval(pkg, t0)
+
+        // Usage limit ALSO exceeded on Day 2 00:05 (locked until Day 3 00:00)
+        val day2_0005 = ZonedDateTime.of(2024, 6, 16, 0, 5, 0, 0, utc).toInstant().toEpochMilli()
+        timeSource.setNowMillis(day2_0005)
+        coordinator.onUsageLimitReached(pkg, 35 * 60_000L)
+
+        // At Day 2 18:00 (32h Monk Mode removal matures), Usage Limit midnight lock is STILL active until Day 3 00:00!
+        timeSource.setNowMillis(t0 + DeferredActionPolicy.REMOVAL_DELAY_MILLIS)
+        coordinator.reconcile()
+
+        assertFalse(pkg in monkModeRepository.snapshot().selectedPackages)
+        assertTrue(pkg in usageLimitRepository.snapshot().limits)
+        val day3Midnight = ZonedDateTime.of(2024, 6, 17, 0, 0, 0, 0, utc).toInstant().toEpochMilli()
+        assertEquals(day3Midnight, (lockStateStore.snapshot()[pkg]?.state as? LockState.LockedUntil)?.untilEpochMillis)
+        assertTrue(gateway.hiddenPackages.contains(pkg))
     }
 }
 
